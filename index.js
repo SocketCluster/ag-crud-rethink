@@ -1137,6 +1137,11 @@ AGCRUDRethink.prototype._read = async function (query, socket) {
 
   await applyPostAccessFilter(accessFilterRequest);
 
+  // Must run before the field is picked so that hidden fields can't be read individually.
+  if (query.id && socket && this.accessFilter) {
+    data = await this.accessFilter.applyReadTransform(accessFilterRequest);
+  }
+
   let result;
   if (query.id) {
     if (query.field) {

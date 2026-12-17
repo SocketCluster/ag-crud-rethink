@@ -39,6 +39,26 @@ losing its connection, the driver backs off exponentially between reconnection a
 apart (so 8 seconds by default; the driver's own default of `6` lets them grow to 64 seconds). Pass
 `databaseOptions.maxExponent` to change it.
 
+## Access control
+
+A model's `access` object can have these optional, possibly async, functions. Each receives
+`{r, socket, action, authToken, query}`:
+
+- `pre` - Called before the operation; throw to block it.
+- `post` - Called with the loaded `resource`, which must not be modified; throw to block the operation.
+- `transformRead` - Called after `post` when a client reads a resource or field by `id`. Returns the `resource` as the
+client should see it. It receives a shallow copy, so replace nested objects rather than modifying them. It does not
+affect real-time channels; use `pre` or `post` to block `subscribe` on hidden fields.
+
+```js
+access: {
+  transformRead: ({ resource }) => {
+    let { updatedByIp, ...visibleResource } = resource;
+    return visibleResource;
+  }
+}
+```
+
 ## Startup helpers
 
 - `crud.waitForConnection()` - Resolves once the database answers a query, retrying as `init()` does. Use it before

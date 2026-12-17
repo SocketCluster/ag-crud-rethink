@@ -409,4 +409,34 @@ AccessController.prototype.applyPostAccessFilter = async function (req) {
   }
 };
 
+AccessController.prototype.applyReadTransform = async function (req) {
+  let {query, resource} = req;
+  let transformRead = this._getModelAccessFilter(query.type, 'transformRead');
+
+  if (!transformRead || resource == null) {
+    return resource;
+  }
+
+  try {
+    let transformedResource = await transformRead({
+      r: this.rethink,
+      socket: req.socket,
+      action: req.action,
+      authToken: req.socket && req.socket.authToken,
+      query,
+      // Copied because the original is shared with the cache.
+      resource: {...resource}
+    });
+    if (transformedResource === undefined) {
+      throw new Error(
+        `The transformRead function of the ${query.type} model did not return a resource`
+      );
+    }
+    return transformedResource;
+  } catch (error) {
+    this.emit('error', {error});
+    throw error;
+  }
+};
+
 module.exports = AccessController;
