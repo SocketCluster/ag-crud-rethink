@@ -146,6 +146,11 @@ Cache.prototype.pass = async function (query, provider) {
       try {
         data = await provider();
       } catch (error) {
+        // Otherwise the entry would stay pending until it expires, and anything which reads
+        // the resource in the meantime would wait for a result which never arrives.
+        if (this.get(query, resourcePath) === cacheEntry) {
+          this.clear(query);
+        }
         this._rejectCacheWatchers(resourcePath, error);
         return;
       }
