@@ -59,6 +59,9 @@ access: {
 }
 ```
 
+If a view has `primaryFields`, they must include any param which access depends on (e.g. `accountId`); on `subscribe`,
+`pre` and `post` do not receive the other params. Do not authorize a view subscription based on its `resource`.
+
 Resource ids cannot contain the `/` character because it separates the type, id and field in channel names.
 
 ## Startup helpers

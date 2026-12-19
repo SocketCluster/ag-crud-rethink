@@ -164,18 +164,28 @@ let AccessController = function (agServer, options) {
           continue;
         }
         channelResourceQuery.action = action.SUBSCRIBE;
+        // The query which is passed to the access filters.
+        let accessQuery = channelResourceQuery;
 
         try {
           // Sometimes the real viewParams may be different from what can be parsed from
           // the channel name; this is because some view params don't affect the real-time
           // delivery of messages but they may still be useful in constructing the view.
-          // Params encoded in the channel name always take precedence, so access checks
-          // are evaluated against the channel the socket is actually subscribing to.
+          // The additional params are only used to construct the view. Messages are routed by
+          // channel name alone, so access filters must only see the params which are part of it;
+          // otherwise a client could gain access to a channel by claiming a narrower view.
           if (channelResourceQuery.view != null && action.data && action.data.viewParams && typeof action.data.viewParams === 'object') {
+            let channelParamNames = Object.keys(channelResourceQuery.viewParams || {});
             channelResourceQuery.viewParams = this._mergeSubscribeViewParams(
               channelResourceQuery,
               action.data.viewParams
             );
+            accessQuery = {
+              ...channelResourceQuery,
+              viewParams: Object.fromEntries(
+                channelParamNames.map((field) => [field, channelResourceQuery.viewParams[field]])
+              )
+            };
           }
           validateQuery(channelResourceQuery, this.schema);
         } catch (validationError) {
@@ -193,6 +203,7 @@ let AccessController = function (agServer, options) {
             socket: action.socket,
             action: 'subscribe',
             query: channelResourceQuery,
+            accessQuery,
             fetchResource: true
           };
           let result;
@@ -212,7 +223,7 @@ let AccessController = function (agServer, options) {
             socket: action.socket,
             action: 'subscribe',
             authToken,
-            query: channelResourceQuery
+            query: accessQuery
           };
           try {
             await preAccessFilter(subscribePreRequest);
@@ -352,7 +363,8 @@ AccessController.prototype.applyPostAccessFilter = async function (req) {
       socket: req.socket,
       action: req.action,
       authToken: req.socket && req.socket.authToken,
-      query
+      // The accessQuery is provided for subscriptions; it may have fewer viewParams than the query.
+      query: req.accessQuery || query
     };
 
     if (req.fetchResource) {
