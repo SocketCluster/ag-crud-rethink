@@ -60,6 +60,10 @@ function validateQuery(query, schema) {
     if (!idIsSet) {
       throw new Error('Invalid field query - The query must have an id property');
     }
+    // A create always inserts the whole value, so a field would be misleading to access filters.
+    if (query.action === 'create') {
+      throw new Error('Invalid field query - The field property cannot be used with the create action');
+    }
   } else if (
     (query.action === 'create' || query.action === 'update') &&
     (typeof query.value !== 'object' || query.value == null)
