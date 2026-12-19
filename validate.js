@@ -50,19 +50,32 @@ function validateQuery(query, schema) {
     }
   }
 
-  let fieldIsSet = !!query.field;
-  let idIsSet = !!query.id;
+  // Only null and undefined count as not set. Other falsy values (e.g. an empty string) must
+  // be rejected; otherwise a field query could be mistaken for a whole document query.
+  let fieldIsSet = query.field != null;
+  let idIsSet = query.id != null;
+  let viewIsSet = query.view != null;
+
+  if (query.action === 'create') {
+    // A create always inserts the whole value under the id inside that value, so a separate
+    // field or id would be misleading to access filters.
+    if (fieldIsSet) {
+      throw new Error('Invalid field query - The field property cannot be used with the create action');
+    }
+    if (idIsSet) {
+      throw new Error('Invalid query - The id property cannot be used with the create action; it can be specified inside the value instead');
+    }
+  }
   if (fieldIsSet) {
     let fieldType = typeof query.field;
     if (fieldType !== 'string') {
       throw new Error(`Invalid field query - The field property must be a string instead of ${fieldType}`);
     }
+    if (query.field === '') {
+      throw new Error('Invalid field query - The field property cannot be an empty string');
+    }
     if (!idIsSet) {
       throw new Error('Invalid field query - The query must have an id property');
-    }
-    // A create always inserts the whole value, so a field would be misleading to access filters.
-    if (query.action === 'create') {
-      throw new Error('Invalid field query - The field property cannot be used with the create action');
     }
   } else if (
     (query.action === 'create' || query.action === 'update') &&
@@ -75,11 +88,21 @@ function validateQuery(query, schema) {
     if (idType !== 'string') {
       throw new Error(`Invalid resource query - The resource id must be a string instead of ${idType}`);
     }
+    if (query.id === '') {
+      throw new Error('Invalid resource query - The resource id cannot be an empty string');
+    }
+    validateIdCharacters(query.id);
+    // The id takes precedence over the view, so a view would be misleading to access filters.
+    if (viewIsSet) {
+      throw new Error('Invalid resource query - The id and view properties cannot be used together');
+    }
+  }
+  if (query.action === 'create' && typeof query.value.id === 'string') {
+    validateIdCharacters(query.value.id);
   }
   if (query.sliceTo != null && typeof query.sliceTo !== 'number') {
     throw new Error('Invalid view query - The sliceTo property must be a number');
   }
-  let viewIsSet = !!query.view;
   if (viewIsSet) {
     validateViewQuery(query, schema);
   }
@@ -94,10 +117,21 @@ function validateQuery(query, schema) {
   }
 }
 
+// Channel names use / to separate the type, id and field, so an id which contains it would
+// be indistinguishable from a field of a different resource.
+function validateIdCharacters(id) {
+  if (id.includes('/')) {
+    throw new Error('Invalid resource query - The resource id cannot contain the / character');
+  }
+}
+
 function validateViewQuery(query, schema) {
   let viewType = typeof query.view;
   if (viewType !== 'string') {
     throw new Error(`Invalid view query - The view property must be a string instead of ${viewType}`);
+  }
+  if (query.view === '') {
+    throw new Error('Invalid view query - The view property cannot be an empty string');
   }
   let viewSchema = getOwnProperty(getOwnProperty(schema, query.type).views, query.view);
   if (!viewSchema) {
@@ -327,9 +361,6 @@ let stringValidators = {
   min: (arg) => {
     return function (value) {
       if (value.length < arg) {
-        if (this.options.blob) {
-          throw new Error(`Value must be at least ${arg} byte${arg === 1 ? '' : 's'} in size`);
-        }
         throw new Error(`Value must be at least ${arg} character${arg === 1 ? '' : 's'} in length`);
       }
       return value;
@@ -338,9 +369,6 @@ let stringValidators = {
   max: (arg) => {
     return function (value) {
       if (value.length > arg) {
-        if (this.options.blob) {
-          throw new Error(`Value cannot exceed ${arg} byte${arg === 1 ? '' : 's'} in size`);
-        }
         throw new Error(`Value cannot exceed ${arg} character${arg === 1 ? '' : 's'} in length`);
       }
       return value;
@@ -349,9 +377,6 @@ let stringValidators = {
   length: (arg) => {
     return function (value) {
       if (value.length !== arg) {
-        if (this.options.blob) {
-          throw new Error(`Value must be exactly ${arg} byte${arg === 1 ? '' : 's'} in size`);
-        }
         throw new Error(`Value must be ${arg} character${arg === 1 ? '' : 's'} long`);
       }
       return value;
@@ -399,6 +424,9 @@ let stringValidators = {
     };
   },
   enum: (arg) => {
+    if (!Array.isArray(arg)) {
+      throw new Error('The enum constraint must be given an array of allowed values');
+    }
     return (value) => {
       if (!arg.includes(value)) {
         throw new Error(`Value must be one of the following: ${arg.join(', ')}`);
@@ -407,8 +435,11 @@ let stringValidators = {
     };
   },
   uuid: (arg) => {
+    let regex = getOwnProperty(UUID_REGEXES, String(arg ?? 'all'));
+    if (!regex) {
+      throw new Error(`The uuid constraint does not support version ${arg} - It must be 3, 4, 5 or unspecified`);
+    }
     return (value) => {
-      let regex = UUID_REGEXES[arg || 'all'];
       if (!value.match(regex)) {
         throw new Error(
           `Value must be a UUID${
@@ -603,6 +634,17 @@ class BooleanTypeConstraint extends TypeConstraint {
 }
 
 class AnyTypeConstraint extends TypeConstraint {
+  // Other types reject missing values through their type validator, but this one has none.
+  validate(value) {
+    if (
+      this.options.required &&
+      (value === undefined || (value === null && !this.options.allowNull))
+    ) {
+      throw new Error('Value is required');
+    }
+    return super.validate(value);
+  }
+
   createSubConstraintWithValidators(newValidators, options) {
     return new AnyTypeConstraint(
       {

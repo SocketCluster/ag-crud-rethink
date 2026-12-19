@@ -1,5 +1,5 @@
 const { constructTransformedRethinkQuery } = require('./query-transformer');
-const { parseChannelResourceQuery } = require('./channel-resource-parser');
+const { isCRUDChannel, parseChannelResourceQuery } = require('./channel-resource-parser');
 const AsyncStreamEmitter = require('async-stream-emitter');
 const jsonStableStringify = require('json-stable-stringify');
 const { validateQuery, getOwnProperty } = require('./validate');
@@ -138,8 +138,7 @@ let AccessController = function (agServer, options) {
       }
 
       if (action.type === action.PUBLISH_IN) {
-        let channelResourceQuery = parseChannelResourceQuery(action.channel);
-        if (channelResourceQuery) {
+        if (isCRUDChannel(action.channel)) {
           // Always block CRUD publish from outside clients.
           let crudPublishNotAllowedError = new Error('Cannot publish to a CRUD resource channel');
           crudPublishNotAllowedError.name = 'CRUDPublishNotAllowedError';
@@ -152,9 +151,16 @@ let AccessController = function (agServer, options) {
 
       if (action.type === action.SUBSCRIBE) {
         let authToken = action.socket.authToken;
+        if (!isCRUDChannel(action.channel)) {
+          action.allow();
+          continue;
+        }
         let channelResourceQuery = parseChannelResourceQuery(action.channel);
         if (!channelResourceQuery) {
-          action.allow();
+          let error = new Error(`Cannot subscribe to the ${action.channel} channel - Invalid CRUD channel name`);
+          error.name = 'CRUDBlockedError';
+          error.type = 'pre';
+          action.block(error);
           continue;
         }
         channelResourceQuery.action = action.SUBSCRIBE;

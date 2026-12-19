@@ -59,6 +59,8 @@ access: {
 }
 ```
 
+Resource ids cannot contain the `/` character because it separates the type, id and field in channel names.
+
 ## Startup helpers
 
 - `crud.waitForConnection()` - Resolves once the database answers a query, retrying as `init()` does. Use it before
