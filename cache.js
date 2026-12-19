@@ -3,7 +3,6 @@ const AsyncStreamEmitter = require('async-stream-emitter');
 let Cache = function (options) {
   AsyncStreamEmitter.call(this);
   this._cache = {};
-  this._watchers = {};
   this.options = options || {};
   this.cacheDuration = this.options.cacheDuration || 10000;
   this.cacheDisabled = !!this.options.cacheDisabled;
@@ -74,29 +73,23 @@ Cache.prototype.get = function (query, resourcePath) {
   return entry.resource;
 };
 
-Cache.prototype._pushWatcher = function (resourcePath, watcher) {
-  if (!this._watchers[resourcePath]) {
-    this._watchers[resourcePath] = [];
-  }
-  this._watchers[resourcePath].push(watcher);
-};
+/*
+  Returns the resource from the cache, or loads it using the provider.
 
-Cache.prototype._resolveCacheWatchers = function (resourcePath, data) {
-  let watcherList = this._watchers[resourcePath] || [];
-  for (let watcher of watcherList) {
-    watcher.resolve(data);
-  }
-  delete this._watchers[resourcePath];
-};
+  Each field of a resource is read and subscribed to separately, so requests for the same
+  resource must share a single database read; those which arrive while it is pending wait for
+  its result.
 
-Cache.prototype._rejectCacheWatchers = function (resourcePath, error) {
-  let watcherList = this._watchers[resourcePath] || [];
-  for (let watcher of watcherList) {
-    watcher.reject(error);
-  }
-  delete this._watchers[resourcePath];
-};
+  An entry is cleared when its resource changes (see _readResource in index.js). The change may
+  come from another host, so it can arrive while a read is pending. The result of that read may
+  be outdated; it is only given to the requests which were already waiting and is not cached.
+  Later requests share a new read.
 
+  The expiry is rolling: each hit extends it, so a busy resource stays in memory until it
+  changes. With a fixed expiry, it would be read from the database again at regular intervals,
+  and each of those reads could overlap with a realtime update and return an old value after
+  clients have received the new one.
+*/
 Cache.prototype.pass = async function (query, provider) {
   if (this.cacheDisabled) {
     return provider();
@@ -110,74 +103,68 @@ Cache.prototype.pass = async function (query, provider) {
 
   let cacheEntry = this.get(query, resourcePath);
 
-  let watcher = {};
-  let promise = new Promise((resolve, reject) => {
-    watcher.resolve = resolve;
-    watcher.reject = reject;
-  });
-
-  this._pushWatcher(resourcePath, watcher);
-
   if (cacheEntry) {
     this.emit('hit', {
        query,
        cacheEntry
     });
-    if (!cacheEntry.pending) {
-      // Keep the entry fresh. This will extend its timeout.
-      this.set(query, cacheEntry, resourcePath);
-      this._resolveCacheWatchers(resourcePath, cacheEntry.resource);
+    if (cacheEntry.pending) {
+      return cacheEntry.promise;
     }
-  } else {
-    this.emit('miss', {query});
-    cacheEntry = {
-      pending: true,
-      patch: {}
-    };
-
+    // Extend the timeout.
     this.set(query, cacheEntry, resourcePath);
-    this.emit('set', {
-      query: this._simplifyQuery(query),
-      cacheEntry
-    });
-
-    (async () => {
-      let data;
-      try {
-        data = await provider();
-      } catch (error) {
-        // Otherwise the entry would stay pending until it expires, and anything which reads
-        // the resource in the meantime would wait for a result which never arrives.
-        if (this.get(query, resourcePath) === cacheEntry) {
-          this.clear(query);
-        }
-        this._rejectCacheWatchers(resourcePath, error);
-        return;
-      }
-
-      let freshCacheEntry = this._cache[resourcePath];
-      if (freshCacheEntry && freshCacheEntry.patch) {
-        let cacheEntryPatch = freshCacheEntry.patch;
-        for (let field of Object.keys(cacheEntryPatch)) {
-          data[field] = cacheEntryPatch[field];
-        }
-      }
-
-      let newCacheEntry = {
-        resource: data
-      };
-
-      this.set(query, newCacheEntry, resourcePath);
-      this.emit('set', {
-        query: this._simplifyQuery(query),
-        cacheEntry: newCacheEntry
-      });
-
-      this._resolveCacheWatchers(resourcePath, data);
-    })();
+    return cacheEntry.resource;
   }
 
-  return promise;
+  this.emit('miss', {query});
+  cacheEntry = {
+    pending: true,
+    patch: {}
+  };
+
+  this.set(query, cacheEntry, resourcePath);
+  cacheEntry.promise = this._load(query, provider, cacheEntry, resourcePath);
+  this.emit('set', {
+    query: this._simplifyQuery(query),
+    cacheEntry
+  });
+
+  return cacheEntry.promise;
+};
+
+Cache.prototype._load = async function (query, provider, pendingEntry, resourcePath) {
+  let data;
+  try {
+    data = await provider();
+  } catch (error) {
+    // Otherwise the entry would stay pending until it expires, and anything which reads
+    // the resource in the meantime would get the same error.
+    if (this.get(query, resourcePath) === pendingEntry) {
+      this.clear(query);
+    }
+    throw error;
+  }
+
+  // If the entry was cleared during the read, the data may be outdated so it is not cached.
+  if (this.get(query, resourcePath) !== pendingEntry) {
+    return data;
+  }
+
+  if (data) {
+    Object.assign(data, pendingEntry.patch);
+  }
+
+  let newCacheEntry = {
+    resource: data
+  };
+
+  this.set(query, newCacheEntry, resourcePath);
+  this.emit('set', {
+    query: this._simplifyQuery(query),
+    cacheEntry: newCacheEntry
+  });
+
+  return data;
 };
 
 Cache.prototype.update = function (query) {

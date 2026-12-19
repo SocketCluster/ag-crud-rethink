@@ -11,7 +11,7 @@ let AccessController = function (agServer, options) {
   this.schema = this.options.schema || {};
   this.maxPageSize = this.options.maxPageSize || null;
   this.rethink = this.options.rethink;
-  this.cache = this.options.cache;
+  this.readResource = this.options.readResource;
   this.agServer = agServer;
 
   this._getModelAccessFilter = (modelType, accessPhase) => {
@@ -379,9 +379,7 @@ AccessController.prototype.applyPostAccessFilter = async function (req) {
 
       if (query.id) {
         try {
-          request.resource = await this.cache.pass(query, async () => {
-            return await this.rethink.table(query.type).get(query.id).run();
-          });
+          request.resource = await this.readResource(query);
         } catch (error) {
           this.emit('error', {error});
           throw new Error('Failed to preload resource due to an unexpected error');

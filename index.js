@@ -158,7 +158,8 @@ let AGCRUDRethink = function (options) {
     cacheDisabled: cacheDisabled,
     cacheDuration: this.options.cacheDuration
   });
-  this.options.cache = this.cache;
+  this._resourceChannelCleanupTimeouts = new Map();
+  this.options.readResource = (query) => this._readResource(query);
 
   (async () => {
     for await (let {query} of this.cache.listener('expire')) {
@@ -167,7 +168,7 @@ let AGCRUDRethink = function (options) {
   })();
   (async () => {
     for await (let {query} of this.cache.listener('clear')) {
-      this._cleanupResourceChannel(query);
+      this._scheduleResourceChannelCleanup(query);
     }
   })();
 
@@ -448,9 +449,26 @@ AGCRUDRethink.prototype._getResourcePropertyChannelName = function (resourceProp
   return this.channelPrefix + resourceProperty.type + '/' + resourceProperty.id + '/' + resourceProperty.field;
 };
 
+// Keeps the subscription for a while after a resource has changed, as it is likely to be read
+// again. Subscribing again takes time to reach the other hosts, and a change which they make in
+// the meantime would be missed.
+AGCRUDRethink.prototype._scheduleResourceChannelCleanup = function (resource) {
+  if (!this.agServer) return;
+  let resourceChannelName = this._getResourceChannelName(resource);
+  clearTimeout(this._resourceChannelCleanupTimeouts.get(resourceChannelName));
+  this._resourceChannelCleanupTimeouts.set(
+    resourceChannelName,
+    setTimeout(() => this._cleanupResourceChannel(resource), this.cache.cacheDuration)
+  );
+};
+
 AGCRUDRethink.prototype._cleanupResourceChannel = function (resource) {
   if (!this.agServer) return;
   let resourceChannelName = this._getResourceChannelName(resource);
+  clearTimeout(this._resourceChannelCleanupTimeouts.get(resourceChannelName));
+  this._resourceChannelCleanupTimeouts.delete(resourceChannelName);
+  // A newer cache entry still needs the subscription.
+  if (this.cache.get(resource)) return;
   let resourceChannel = this.agServer.exchange.channel(resourceChannelName);
   resourceChannel.unsubscribe();
   resourceChannel.kill();
@@ -1059,6 +1077,32 @@ AGCRUDRethink.prototype.read = async function (query, socket) {
   return this._read(query, socket);
 };
 
+// Reads a document through the cache. Anything which caches a document must go through here, so
+// that the cache entry is cleared when the document changes.
+AGCRUDRethink.prototype._readResource = async function (query) {
+  // The resource channel subscription only exists to invalidate the cache entry.
+  // It is cleaned up once the resource is no longer being read, so it must not be
+  // created when the cache is disabled; otherwise every distinct id would leave a
+  // subscription behind.
+  let shouldWatchResource = !this.cache.cacheDisabled && !!this.agServer;
+  let resourceChannelName = this._getResourceChannelName(query);
+  let isSubscribedToResourceChannel = !shouldWatchResource ||
+    this.agServer.exchange.isSubscribed(resourceChannelName, true);
+
+  if (!isSubscribedToResourceChannel) {
+    let resourceChannel = this.agServer.exchange.subscribe(resourceChannelName);
+    (async () => {
+      for await (let resourceData of resourceChannel) {
+        this._handleResourceChange(query);
+      }
+    })();
+  }
+
+  return this.cache.pass(query, async () => {
+    return await this.rethink.table(query.type).get(query.id).run();
+  });
+};
+
 AGCRUDRethink.prototype._read = async function (query, socket) {
   let pageSize = query.pageSize ?? this.options.defaultPageSize;
   let modelValidator = getOwnProperty(this.modelValidators, query.type);
@@ -1072,27 +1116,7 @@ AGCRUDRethink.prototype._read = async function (query, socket) {
   let count;
 
   if (query.id) {
-    // The resource channel subscription only exists to invalidate the cache entry.
-    // It is cleaned up when the cache entry expires or is cleared, so it must not be
-    // created when the cache is disabled; otherwise every distinct id would leave a
-    // subscription behind.
-    let shouldWatchResource = !this.cache.cacheDisabled && !!this.agServer;
-    let resourceChannelName = this._getResourceChannelName(query);
-    let isSubscribedToResourceChannel = !shouldWatchResource ||
-      this.agServer.exchange.isSubscribed(resourceChannelName, true);
-
-    if (!isSubscribedToResourceChannel) {
-      let resourceChannel = this.agServer.exchange.subscribe(resourceChannelName);
-      (async () => {
-        for await (let resourceData of resourceChannel) {
-          this._handleResourceChange(query);
-        }
-      })();
-    }
-
-    data = await this.cache.pass(query, async () => {
-      return await this.rethink.table(query.type).get(query.id).run();
-    });
+    data = await this._readResource(query);
   } else {
     let rethinkQuery = constructTransformedRethinkQuery(this.options, this.rethink.table(query.type), query.type, query.view, query.viewParams);
 
